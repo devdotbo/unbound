@@ -44,6 +44,126 @@
 #include "util/storage/lruhash.h"
 #include "util/fptr_wlist.h"
 
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef USE_WINSOCK
+#include <sys/mman.h>
+#endif
+
+void bin_init(struct lruhash_bin* array, size_t size);
+
+static void
+lruhash_prefetch_bin(struct lruhash_bin* bin)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	__builtin_prefetch(bin, 0, 3);
+#else
+	(void)bin;
+#endif
+}
+
+static void
+lruhash_destroy_bin_locks(struct lruhash_bin* array, size_t size)
+{
+	size_t i;
+
+	if(!array)
+		return;
+	for(i=0; i<size; i++)
+		lock_quick_destroy(&array[i].lock);
+}
+
+static void
+lruhash_free_bin_storage(struct lruhash_bin* array, size_t alloc_size,
+	int uses_mmap)
+{
+	if(!array)
+		return;
+	if(uses_mmap) {
+#ifndef USE_WINSOCK
+		(void)munmap(array, alloc_size);
+#else
+		free(array);
+#endif
+	} else	free(array);
+}
+
+static int
+lruhash_channel_hedging_enabled(void)
+{
+	const char* value = getenv("UNBOUND_CHANNEL_HEDGING");
+
+	return value && value[0] != 0 && strcmp(value, "0") != 0;
+}
+
+static int
+lruhash_hugepage_alloc(size_t array_bytes, struct lruhash_bin** array)
+{
+#ifndef USE_WINSOCK
+#if defined(MAP_HUGETLB) && defined(MAP_HUGE_SHIFT) && \
+	(defined(MAP_ANONYMOUS) || defined(MAP_ANON))
+	int flags = MAP_PRIVATE;
+
+#ifdef MAP_ANONYMOUS
+	flags |= MAP_ANONYMOUS;
+#else
+	flags |= MAP_ANON;
+#endif
+	*array = mmap(NULL, array_bytes, PROT_READ | PROT_WRITE,
+		flags | MAP_HUGETLB | (21 << MAP_HUGE_SHIFT), -1, 0);
+	if(*array != MAP_FAILED) {
+		memset(*array, 0, array_bytes);
+		return 1;
+	}
+#endif
+#endif
+	*array = NULL;
+	return 0;
+}
+
+static int
+lruhash_alloc_bins(size_t size, int want_hedged,
+	struct lruhash_bin** array, struct lruhash_bin** hedged_array,
+	size_t* alloc_size, int* uses_mmap)
+{
+	size_t array_bytes = size * sizeof(struct lruhash_bin);
+
+	*array = NULL;
+	*hedged_array = NULL;
+	*alloc_size = array_bytes;
+	*uses_mmap = 0;
+
+	if(!lruhash_hugepage_alloc(array_bytes, array)) {
+		*array = (struct lruhash_bin*)calloc(size,
+			sizeof(struct lruhash_bin));
+		if(!*array)
+			return 0;
+	} else	*uses_mmap = 1;
+
+	if(want_hedged) {
+		if(*uses_mmap) {
+			if(!lruhash_hugepage_alloc(array_bytes, hedged_array))
+				*hedged_array = NULL;
+		} else {
+			*hedged_array = (struct lruhash_bin*)calloc(size,
+				sizeof(struct lruhash_bin));
+		}
+	}
+
+	bin_init(*array, size);
+	return 1;
+}
+
+static void
+lruhash_sync_bin_idx(struct lruhash* table, size_t idx)
+{
+	if(!table->channel_hedging || !table->hedged_array)
+		return;
+	table->hedged_array[idx].overflow_list =
+		table->array[idx].overflow_list;
+}
+
 void
 bin_init(struct lruhash_bin* array, size_t size)
 {
@@ -64,6 +184,7 @@ lruhash_create(size_t start_size, size_t maxmem,
 	lruhash_delkeyfunc_type delkeyfunc,
 	lruhash_deldatafunc_type deldatafunc, void* arg)
 {
+	int want_hedging = lruhash_channel_hedging_enabled();
 	struct lruhash* table = (struct lruhash*)calloc(1, 
 		sizeof(struct lruhash));
 	if(!table)
@@ -82,16 +203,20 @@ lruhash_create(size_t start_size, size_t maxmem,
 	table->space_used = 0;
 	table->space_max = maxmem;
 	table->max_collisions = 0;
-	table->array = calloc(table->size, sizeof(struct lruhash_bin));
-	if(!table->array) {
+	if(!lruhash_alloc_bins(table->size, want_hedging, &table->array,
+		&table->hedged_array, &table->array_alloc_size,
+		&table->array_uses_mmap)) {
 		lock_quick_destroy(&table->lock);
 		free(table);
 		return NULL;
 	}
-	bin_init(table->array, table->size);
+	table->channel_hedging = want_hedging && table->hedged_array != NULL;
 	lock_protect(&table->lock, table, sizeof(*table));
 	lock_protect(&table->lock, table->array, 
 		table->size*sizeof(struct lruhash_bin));
+	if(table->channel_hedging)
+		lock_protect(&table->lock, table->hedged_array,
+			table->size*sizeof(struct lruhash_bin));
 	return table;
 }
 
@@ -160,7 +285,11 @@ lruhash_delete(struct lruhash* table)
 	lock_quick_destroy(&table->lock);
 	for(i=0; i<table->size; i++)
 		bin_delete(table, &table->array[i]);
-	free(table->array);
+	if(table->channel_hedging)
+		lruhash_free_bin_storage(table->hedged_array,
+			table->array_alloc_size, table->array_uses_mmap);
+	lruhash_free_bin_storage(table->array, table->array_alloc_size,
+		table->array_uses_mmap);
 	free(table);
 }
 
@@ -204,6 +333,7 @@ reclaim_space(struct lruhash* table, struct lruhash_entry** list)
 		table->num --;
 		lock_quick_lock(&bin->lock);
 		bin_overflow_remove(bin, d);
+		lruhash_sync_bin_idx(table, d->hash & table->size_mask);
 		d->overflow_next = *list;
 		*list = d;
 		lock_rw_wrlock(&d->lock);
@@ -236,34 +366,53 @@ void
 table_grow(struct lruhash* table)
 {
 	struct lruhash_bin* newa;
+	struct lruhash_bin* newh;
 	int newmask;
 	size_t i;
+	size_t new_alloc_size;
+	int new_uses_mmap;
 	if(table->size_mask == (int)(((size_t)-1)>>1)) {
 		log_err("hash array malloc: size_t too small");
 		return;
 	}
 	/* try to allocate new array, if not fail */
-	newa = calloc(table->size*2, sizeof(struct lruhash_bin));
-	if(!newa) {
+	if(!lruhash_alloc_bins(table->size*2, table->channel_hedging,
+		&newa, &newh,
+		&new_alloc_size, &new_uses_mmap)) {
 		log_err("hash grow: malloc failed");
 		/* continue with smaller array. Though its slower. */
 		return;
 	}
-	bin_init(newa, table->size*2);
 	newmask = (table->size_mask << 1) | 1;
 	bin_split(table, newa, newmask);
+	if(newh) {
+		size_t newsize = table->size * 2;
+		for(i=0; i<newsize; i++)
+			newh[i].overflow_list = newa[i].overflow_list;
+	}
 	/* delete the old bins */
 	lock_unprotect(&table->lock, table->array);
-	for(i=0; i<table->size; i++) {
-		lock_quick_destroy(&table->array[i].lock);
-	}
-	free(table->array);
+	if(table->channel_hedging)
+		lock_unprotect(&table->lock, table->hedged_array);
+	lruhash_destroy_bin_locks(table->array, table->size);
+	if(table->channel_hedging)
+		lruhash_free_bin_storage(table->hedged_array,
+			table->array_alloc_size, table->array_uses_mmap);
+	lruhash_free_bin_storage(table->array, table->array_alloc_size,
+		table->array_uses_mmap);
 	
 	table->size *= 2;
 	table->size_mask = newmask;
 	table->array = newa;
+	table->hedged_array = newh;
+	table->channel_hedging = (newh != NULL);
+	table->array_alloc_size = new_alloc_size;
+	table->array_uses_mmap = new_uses_mmap;
 	lock_protect(&table->lock, table->array, 
 		table->size*sizeof(struct lruhash_bin));
+	if(table->channel_hedging)
+		lock_protect(&table->lock, table->hedged_array,
+			table->size*sizeof(struct lruhash_bin));
 	return;
 }
 
@@ -327,6 +476,7 @@ lruhash_insert(struct lruhash* table, hashvalue_type hash,
 		/* if not: add to bin */
 		entry->overflow_next = bin->overflow_list;
 		bin->overflow_list = entry;
+		lruhash_sync_bin_idx(table, hash & table->size_mask);
 		lru_front(table, entry);
 		table->num++;
 		if (table->max_collisions < collisions)
@@ -365,10 +515,15 @@ lruhash_lookup(struct lruhash* table, hashvalue_type hash, void* key, int wr)
 {
 	struct lruhash_entry* entry;
 	struct lruhash_bin* bin;
+	struct lruhash_bin* hedged_array = table->hedged_array;
+	size_t idx;
 	fptr_ok(fptr_whitelist_hash_compfunc(table->compfunc));
 
+	if(hedged_array)
+		lruhash_prefetch_bin(&hedged_array[hash & table->size_mask]);
 	lock_quick_lock(&table->lock);
-	bin = &table->array[hash & table->size_mask];
+	idx = hash & table->size_mask;
+	bin = &table->array[idx];
 	lock_quick_lock(&bin->lock);
 	if((entry=bin_find_entry(table, bin, hash, key, NULL)))
 		lru_touch(table, entry);
@@ -399,6 +554,7 @@ lruhash_remove(struct lruhash* table, hashvalue_type hash, void* key)
 	lock_quick_lock(&bin->lock);
 	if((entry=bin_find_entry(table, bin, hash, key, NULL))) {
 		bin_overflow_remove(bin, entry);
+		lruhash_sync_bin_idx(table, hash & table->size_mask);
 		lru_remove(table, entry);
 	} else {
 		lock_quick_unlock(&table->lock);
@@ -455,6 +611,7 @@ lruhash_clear(struct lruhash* table)
 	lock_quick_lock(&table->lock);
 	for(i=0; i<table->size; i++) {
 		bin_clear(table, &table->array[i]);
+		lruhash_sync_bin_idx(table, i);
 	}
 	table->lru_start = NULL;
 	table->lru_end = NULL;
@@ -515,6 +672,8 @@ lruhash_get_mem(struct lruhash* table)
 		s += (table->size)*(sizeof(struct lruhash_bin) + 
 			lock_get_mem(&table->array[0].lock));
 #endif
+	if(table->channel_hedging && table->size != 0)
+		s += (table->size)*sizeof(struct lruhash_bin);
 	lock_quick_unlock(&table->lock);
 	s += lock_get_mem(&table->lock);
 	return s;
@@ -675,6 +834,7 @@ lruhash_insert_or_retrieve(struct lruhash* table, hashvalue_type hash,
 		/* if not: add to bin */
 		entry->overflow_next = bin->overflow_list;
 		bin->overflow_list = entry;
+		lruhash_sync_bin_idx(table, hash & table->size_mask);
 		lru_front(table, entry);
 		table->num++;
 		if (table->max_collisions < collisions)
@@ -703,4 +863,3 @@ lruhash_insert_or_retrieve(struct lruhash* table, hashvalue_type hash,
 	/* return the entry that was selected */
 	return found;
 }
-

@@ -166,6 +166,14 @@ struct lruhash {
 	int size_mask;
 	/** lookup array of bins */
 	struct lruhash_bin* array;
+	/** alternate-channel replica of the lookup array */
+	struct lruhash_bin* hedged_array;
+	/** true if opt-in channel hedging is enabled for the bin array */
+	int channel_hedging;
+	/** allocation size for each bin array */
+	size_t array_alloc_size;
+	/** true if the bin arrays were allocated with mmap */
+	int array_uses_mmap;
 
 	/** the lru list, start and end, noncyclical double linked list. */
 	struct lruhash_entry* lru_start;
