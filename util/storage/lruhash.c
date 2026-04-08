@@ -515,14 +515,13 @@ lruhash_lookup(struct lruhash* table, hashvalue_type hash, void* key, int wr)
 {
 	struct lruhash_entry* entry;
 	struct lruhash_bin* bin;
-	struct lruhash_bin* hedged_array = table->hedged_array;
 	size_t idx;
 	fptr_ok(fptr_whitelist_hash_compfunc(table->compfunc));
 
-	if(hedged_array)
-		lruhash_prefetch_bin(&hedged_array[hash & table->size_mask]);
 	lock_quick_lock(&table->lock);
 	idx = hash & table->size_mask;
+	if(table->channel_hedging)
+		lruhash_prefetch_bin(&table->hedged_array[idx]);
 	bin = &table->array[idx];
 	lock_quick_lock(&bin->lock);
 	if((entry=bin_find_entry(table, bin, hash, key, NULL)))

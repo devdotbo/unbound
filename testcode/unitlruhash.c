@@ -44,6 +44,9 @@
 #include "util/storage/lruhash.h"
 #include "util/storage/slabhash.h" /* for the test structures */
 
+#include <stdlib.h>
+#include <string.h>
+
 /** use this type for the lruhash test key */
 typedef struct slabhash_testkey testkey_type;
 /** use this type for the lruhash test data */
@@ -477,11 +480,39 @@ test_threaded_table(struct lruhash* table)
 	if(0) lruhash_status(table, "hashtest", 1);
 }
 
+static char*
+enable_channel_hedging_env(void)
+{
+	const char* prev = getenv("UNBOUND_CHANNEL_HEDGING");
+	char* saved = NULL;
+
+	if(prev) {
+		saved = strdup(prev);
+		if(!saved)
+			fatal_exit("out of memory");
+	}
+	if(setenv("UNBOUND_CHANNEL_HEDGING", "1", 1) != 0)
+		fatal_exit("setenv failed");
+	return saved;
+}
+
+static void
+restore_channel_hedging_env(char* saved)
+{
+	if(saved) {
+		if(setenv("UNBOUND_CHANNEL_HEDGING", saved, 1) != 0)
+			fatal_exit("setenv restore failed");
+		free(saved);
+	} else if(unsetenv("UNBOUND_CHANNEL_HEDGING") != 0)
+		fatal_exit("unsetenv failed");
+}
+
 void lruhash_test(void)
 {
 	/* start very very small array, so it can do lots of table_grow() */
 	/* also small in size so that reclaim has to be done quickly. */
 	struct lruhash* table ;
+	char* saved_env;
 	unit_show_feature("lruhash");
 	table = lruhash_create(2, 8192, 
 		test_slabhash_sizefunc, test_slabhash_compfunc, 
@@ -496,4 +527,13 @@ void lruhash_test(void)
 		test_slabhash_delkey, test_slabhash_deldata, NULL);
 	test_threaded_table(table);
 	lruhash_delete(table);
+
+	saved_env = enable_channel_hedging_env();
+	table = lruhash_create(2, 8192,
+		test_slabhash_sizefunc, test_slabhash_compfunc,
+		test_slabhash_delkey, test_slabhash_deldata, NULL);
+	test_short_table(table);
+	test_long_table(table);
+	lruhash_delete(table);
+	restore_channel_hedging_env(saved_env);
 }
