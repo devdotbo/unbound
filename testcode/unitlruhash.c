@@ -532,8 +532,17 @@ void lruhash_test(void)
 	table = lruhash_create(2, 8192,
 		test_slabhash_sizefunc, test_slabhash_compfunc,
 		test_slabhash_delkey, test_slabhash_deldata, NULL);
+	unit_assert(table->channel_hedging);
+	unit_assert(table->hedged_array != NULL);
 	test_short_table(table);
 	test_long_table(table);
+	lruhash_delete(table);
+	table = lruhash_create(2, 8192,
+		test_slabhash_sizefunc, test_slabhash_compfunc,
+		test_slabhash_delkey, test_slabhash_deldata, NULL);
+	unit_assert(table->channel_hedging);
+	unit_assert(table->hedged_array != NULL);
+	test_threaded_table(table);
 	lruhash_delete(table);
 	restore_channel_hedging_env(saved_env);
 }

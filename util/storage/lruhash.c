@@ -143,8 +143,12 @@ lruhash_alloc_bins(size_t size, int want_hedged,
 
 	if(want_hedged) {
 		if(*uses_mmap) {
-			if(!lruhash_hugepage_alloc(array_bytes, hedged_array))
-				*hedged_array = NULL;
+			if(!lruhash_hugepage_alloc(array_bytes, hedged_array)) {
+				/* hugepage failed for hedged; fall back to
+				 * calloc so hedging is not silently lost */
+				*hedged_array = (struct lruhash_bin*)calloc(
+					size, sizeof(struct lruhash_bin));
+			}
 		} else {
 			*hedged_array = (struct lruhash_bin*)calloc(size,
 				sizeof(struct lruhash_bin));
@@ -405,6 +409,9 @@ table_grow(struct lruhash* table)
 	table->size_mask = newmask;
 	table->array = newa;
 	table->hedged_array = newh;
+	if(table->channel_hedging && !newh)
+		log_err("hash grow: channel hedging disabled, "
+			"hedged array allocation failed");
 	table->channel_hedging = (newh != NULL);
 	table->array_alloc_size = new_alloc_size;
 	table->array_uses_mmap = new_uses_mmap;

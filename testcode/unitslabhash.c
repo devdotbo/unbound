@@ -409,8 +409,17 @@ void slabhash_test(void)
 	table = slabhash_create(4, 2, 10400,
 		test_slabhash_sizefunc, test_slabhash_compfunc,
 		test_slabhash_delkey, test_slabhash_deldata, NULL);
+	unit_assert(table->array[0]->channel_hedging);
+	unit_assert(table->array[0]->hedged_array != NULL);
 	test_short_table(table);
 	test_long_table(table);
+	slabhash_delete(table);
+	table = slabhash_create(4, 2, 10400,
+		test_slabhash_sizefunc, test_slabhash_compfunc,
+		test_slabhash_delkey, test_slabhash_deldata, NULL);
+	unit_assert(table->array[0]->channel_hedging);
+	unit_assert(table->array[0]->hedged_array != NULL);
+	test_threaded_table(table);
 	slabhash_delete(table);
 	restore_channel_hedging_env(saved_env);
 }
