@@ -125,7 +125,7 @@ lruhash_hugepage_alloc(size_t array_bytes, struct lruhash_bin** array)
 static int
 lruhash_alloc_bins(size_t size, int want_hedged,
 	struct lruhash_bin** array, struct lruhash_bin** hedged_array,
-	size_t* alloc_size, int* uses_mmap)
+	size_t* alloc_size, int* uses_mmap, int* hedged_uses_mmap)
 {
 	size_t array_bytes = size * sizeof(struct lruhash_bin);
 
@@ -133,6 +133,7 @@ lruhash_alloc_bins(size_t size, int want_hedged,
 	*hedged_array = NULL;
 	*alloc_size = array_bytes;
 	*uses_mmap = 0;
+	*hedged_uses_mmap = 0;
 
 	if(!lruhash_hugepage_alloc(array_bytes, array)) {
 		*array = (struct lruhash_bin*)calloc(size,
@@ -148,7 +149,7 @@ lruhash_alloc_bins(size_t size, int want_hedged,
 				 * calloc so hedging is not silently lost */
 				*hedged_array = (struct lruhash_bin*)calloc(
 					size, sizeof(struct lruhash_bin));
-			}
+			} else	*hedged_uses_mmap = 1;
 		} else {
 			*hedged_array = (struct lruhash_bin*)calloc(size,
 				sizeof(struct lruhash_bin));
@@ -209,7 +210,7 @@ lruhash_create(size_t start_size, size_t maxmem,
 	table->max_collisions = 0;
 	if(!lruhash_alloc_bins(table->size, want_hedging, &table->array,
 		&table->hedged_array, &table->array_alloc_size,
-		&table->array_uses_mmap)) {
+		&table->array_uses_mmap, &table->hedged_uses_mmap)) {
 		lock_quick_destroy(&table->lock);
 		free(table);
 		return NULL;
@@ -291,7 +292,7 @@ lruhash_delete(struct lruhash* table)
 		bin_delete(table, &table->array[i]);
 	if(table->channel_hedging)
 		lruhash_free_bin_storage(table->hedged_array,
-			table->array_alloc_size, table->array_uses_mmap);
+			table->array_alloc_size, table->hedged_uses_mmap);
 	lruhash_free_bin_storage(table->array, table->array_alloc_size,
 		table->array_uses_mmap);
 	free(table);
@@ -375,6 +376,8 @@ table_grow(struct lruhash* table)
 	size_t i;
 	size_t new_alloc_size;
 	int new_uses_mmap;
+	int new_hedged_uses_mmap;
+	int old_hedged_uses_mmap;
 	if(table->size_mask == (int)(((size_t)-1)>>1)) {
 		log_err("hash array malloc: size_t too small");
 		return;
@@ -382,7 +385,7 @@ table_grow(struct lruhash* table)
 	/* try to allocate new array, if not fail */
 	if(!lruhash_alloc_bins(table->size*2, table->channel_hedging,
 		&newa, &newh,
-		&new_alloc_size, &new_uses_mmap)) {
+		&new_alloc_size, &new_uses_mmap, &new_hedged_uses_mmap)) {
 		log_err("hash grow: malloc failed");
 		/* continue with smaller array. Though its slower. */
 		return;
@@ -398,10 +401,11 @@ table_grow(struct lruhash* table)
 	lock_unprotect(&table->lock, table->array);
 	if(table->channel_hedging)
 		lock_unprotect(&table->lock, table->hedged_array);
+	old_hedged_uses_mmap = table->hedged_uses_mmap;
 	lruhash_destroy_bin_locks(table->array, table->size);
 	if(table->channel_hedging)
 		lruhash_free_bin_storage(table->hedged_array,
-			table->array_alloc_size, table->array_uses_mmap);
+			table->array_alloc_size, old_hedged_uses_mmap);
 	lruhash_free_bin_storage(table->array, table->array_alloc_size,
 		table->array_uses_mmap);
 	
@@ -415,6 +419,7 @@ table_grow(struct lruhash* table)
 	table->channel_hedging = (newh != NULL);
 	table->array_alloc_size = new_alloc_size;
 	table->array_uses_mmap = new_uses_mmap;
+	table->hedged_uses_mmap = new_hedged_uses_mmap;
 	lock_protect(&table->lock, table->array, 
 		table->size*sizeof(struct lruhash_bin));
 	if(table->channel_hedging)

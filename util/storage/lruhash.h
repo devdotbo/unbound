@@ -174,6 +174,8 @@ struct lruhash {
 	size_t array_alloc_size;
 	/** true if the bin arrays were allocated with mmap */
 	int array_uses_mmap;
+	/** true if the hedged bin array was allocated with mmap */
+	int hedged_uses_mmap;
 
 	/** the lru list, start and end, noncyclical double linked list. */
 	struct lruhash_entry* lru_start;

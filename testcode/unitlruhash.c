@@ -275,6 +275,20 @@ testlookup(struct lruhash* table, testdata_type* ref[])
 	delkey(key);
 }
 
+/** check hedged array integrity */
+static void
+check_hedged_sync(struct lruhash* table)
+{
+	size_t i;
+
+	if(!table->channel_hedging)
+		return;
+	unit_assert(table->hedged_array != NULL);
+	for(i=0; i<table->size; i++)
+		unit_assert(table->hedged_array[i].overflow_list ==
+			table->array[i].overflow_list);
+}
+
 /** check integrity of hash table */
 static void
 check_table(struct lruhash* table)
@@ -308,6 +322,7 @@ check_table(struct lruhash* table)
 	/* this assertion is specific to the unit test */
 	unit_assert( table->space_used == 
 		table->num * test_slabhash_sizefunc(NULL, NULL) );
+	check_hedged_sync(table);
 	lock_quick_unlock(&table->lock);
 }
 
